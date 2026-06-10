@@ -55,7 +55,8 @@ review::invoke_claude() {
     --agent gitlab-mr-reviewer \
     --output-format text \
     --max-turns 1 \
-    < "$prompt_path"
+    < "$prompt_path" \
+    | sed '/^[[:space:]]*```/d'
 }
 
 # Validate the structure of the verdict JSON. Returns 0 on success.

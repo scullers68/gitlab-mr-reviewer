@@ -199,7 +199,12 @@ process_mr() {
   gitlab::mr_diff "$project" "$iid" >"$diff_path"
 
   log::info "running review for MR !$iid"
-  verdict="$(run_review "$mr_json" "$diff_path")"
+  if ! verdict="$(run_review "$mr_json" "$diff_path")"; then
+    log::error "review failed for MR !$iid — skipping"
+    jq -n --arg p "$project" --argjson i "$iid" \
+      '{project: $p, iid: $i, action: "review_failed", merged: false}'
+    return 0
+  fi
 
   approved="$(     echo "$verdict" | jq -r '.approved')"
   blocker_count="$(echo "$verdict" | jq '.blocking | length')"
