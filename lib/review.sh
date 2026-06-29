@@ -50,13 +50,17 @@ review::render_prompt() {
 review::invoke_claude() {
   local prompt_path="$1"
   local claude_bin="${CLAUDE_BIN:-claude}"
-  "$claude_bin" \
-    -p \
-    --agent gitlab-mr-reviewer \
-    --output-format text \
-    --max-turns 1 \
-    < "$prompt_path" \
-    | sed '/^[[:space:]]*```/d'
+  # cd to PROJECT_ROOT so Claude picks up the project-local .claude/agents/ directory
+  (
+    cd "$PROJECT_ROOT"
+    "$claude_bin" \
+      -p \
+      --agent gitlab-mr-reviewer \
+      --output-format text \
+      --max-turns 1 \
+      < "$prompt_path" \
+      | sed '/^[[:space:]]*```/d'
+  )
 }
 
 # Validate the structure of the verdict JSON. Returns 0 on success.
