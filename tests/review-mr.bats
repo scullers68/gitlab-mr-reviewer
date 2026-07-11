@@ -48,11 +48,20 @@ EOF
 #   view.json      → glab mr view
 #   diff.patch     → glab mr diff
 #   list.json      → glab mr list
+#   notes.json     → glab api .../notes   (optional; defaults to [])
 make_glab_stub() {
   local fixtures_dir="$1"
   cat >"$FAKE_BIN/glab" <<EOF
 #!/usr/bin/env bash
 echo "glab \$*" >>"\$CALL_LOG"
+if [[ "\$1" == "api" ]]; then
+  if [[ -f "$fixtures_dir/notes.json" ]]; then
+    cat "$fixtures_dir/notes.json"
+  else
+    echo "[]"
+  fi
+  exit 0
+fi
 case "\$1 \$2" in
   "mr view")   cat "$fixtures_dir/view.json" ;;
   "mr diff")   cat "$fixtures_dir/diff.patch" ;;
@@ -242,6 +251,105 @@ JSON
   [ "$status" -eq 0 ]
   [[ "$output" == *'"action": "skipped"'* ]]
   [[ "$output" == *"target_branch=develop"* ]]
+}
+
+# --- dedupe guard ----------------------------------------------------------
+#
+# The summary note carries an invisible `<!-- gitlab-mr-reviewer:sha=... -->`
+# marker. A later run that sees the marker for the MR's current head sha must
+# not review the same revision twice.
+
+@test "skips MR already reviewed at the current head sha" {
+  setup_jq
+  local fx="$TMPDIR_T/fx"; mkdir -p "$fx"
+  cat >"$fx/view.json" <<'JSON'
+{"state":"opened","draft":false,"has_conflicts":false,"target_branch":"main","title":"x","description":"","sha":"cafe1234","head_pipeline":{"status":"success"}}
+JSON
+  echo "" >"$fx/diff.patch"
+  echo "[]" >"$fx/list.json"
+  cat >"$fx/notes.json" <<'JSON'
+[{"body":"### Autonomous review summary\n\nLooks fine.\n\n<!-- gitlab-mr-reviewer:sha=cafe1234 -->"}]
+JSON
+  make_glab_stub "$fx"
+  make_claude_stub '{"approved":true,"blocking":[],"suggestions":[],"summary":"ok"}'
+
+  run "$PROJECT_ROOT/bin/review-mr.sh" acme/widgets 7
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"action": "skipped"'* ]]
+  [[ "$output" == *"already reviewed"* ]]
+  # The whole point: no second review, no second batch of notes, no merge.
+  ! grep -q '^claude '        "$CALL_LOG"
+  ! grep -q '^glab mr note'   "$CALL_LOG"
+  ! grep -q '^glab mr merge'  "$CALL_LOG"
+}
+
+@test "reviews MR when the only marker is for an older sha" {
+  setup_jq
+  local fx="$TMPDIR_T/fx"; mkdir -p "$fx"
+  cat >"$fx/view.json" <<'JSON'
+{"state":"opened","draft":false,"has_conflicts":false,"target_branch":"main","title":"x","description":"","sha":"newsha99","head_pipeline":{"status":"success"}}
+JSON
+  echo "" >"$fx/diff.patch"
+  echo "[]" >"$fx/list.json"
+  cat >"$fx/notes.json" <<'JSON'
+[{"body":"### Autonomous review summary\n\nOld run.\n\n<!-- gitlab-mr-reviewer:sha=cafe1234 -->"}]
+JSON
+  make_glab_stub "$fx"
+  make_claude_stub '{"approved":true,"blocking":[],"suggestions":[],"summary":"ok"}'
+
+  run "$PROJECT_ROOT/bin/review-mr.sh" acme/widgets 7
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"action": "merged"'* ]]
+  grep -q '^claude ' "$CALL_LOG"
+}
+
+@test "summary note embeds a marker carrying the head sha" {
+  setup_jq
+  local fx="$TMPDIR_T/fx"; mkdir -p "$fx"
+  cat >"$fx/view.json" <<'JSON'
+{"state":"opened","draft":false,"has_conflicts":false,"target_branch":"main","title":"x","description":"","sha":"abc99def","head_pipeline":{"status":"success"}}
+JSON
+  echo "" >"$fx/diff.patch"
+  echo "[]" >"$fx/list.json"
+  make_glab_stub "$fx"
+  make_claude_stub '{"approved":false,"blocking":["nope"],"suggestions":[],"summary":"Do not merge."}'
+
+  run "$PROJECT_ROOT/bin/review-mr.sh" acme/widgets 7
+  [ "$status" -eq 0 ]
+  grep -q '<!-- gitlab-mr-reviewer:sha=abc99def -->' "$CALL_LOG"
+}
+
+@test "skips MR when existing notes cannot be fetched" {
+  setup_jq
+  local fx="$TMPDIR_T/fx"; mkdir -p "$fx"
+  cat >"$fx/view.json" <<'JSON'
+{"state":"opened","draft":false,"has_conflicts":false,"target_branch":"main","title":"x","description":"","sha":"cafe1234","head_pipeline":{"status":"success"}}
+JSON
+  echo "" >"$fx/diff.patch"
+  echo "[]" >"$fx/list.json"
+  make_glab_stub "$fx"
+  # Override: the notes endpoint is down.
+  cat >"$FAKE_BIN/glab" <<'EOF'
+#!/usr/bin/env bash
+echo "glab $*" >>"$CALL_LOG"
+if [[ "$1" == "api" ]]; then
+  echo "500 Internal Server Error" >&2
+  exit 1
+fi
+case "$1 $2" in
+  "mr view") cat "$TMPDIR_T/fx/view.json" ;;
+  *) : ;;
+esac
+EOF
+  chmod +x "$FAKE_BIN/glab"
+  make_claude_stub '{"approved":true,"blocking":[],"suggestions":[],"summary":"ok"}'
+
+  run "$PROJECT_ROOT/bin/review-mr.sh" acme/widgets 7
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'"action": "skipped"'* ]]
+  # Fail closed: an unreadable note list must not license a duplicate review.
+  ! grep -q '^claude '       "$CALL_LOG"
+  ! grep -q '^glab mr note'  "$CALL_LOG"
 }
 
 # --- happy paths ----------------------------------------------------------
