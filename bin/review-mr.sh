@@ -158,13 +158,18 @@ run_review() {
 }
 
 # Posts the summary plus one note per blocking issue and per suggestion.
+# The summary goes first and carries the dedupe marker, so a run that dies
+# part-way through leaves the revision marked rather than half-reviewed.
 post_feedback() {
-  local project="$1" iid="$2" verdict="$3"
-  local summary
+  local project="$1" iid="$2" verdict="$3" sha="$4"
+  local summary body
 
   summary="$(echo "$verdict" | jq -r '.summary')"
-  printf '### Autonomous review summary\n\n%s\n' "$summary" \
-    | gitlab::mr_note "$project" "$iid"
+  body="$(printf '### Autonomous review summary\n\n%s\n' "$summary")"
+  if [[ -n "$sha" ]]; then
+    body="$(printf '%s\n%s\n' "$body" "$(gitlab::review_marker "$sha")")"
+  fi
+  printf '%s\n' "$body" | gitlab::mr_note "$project" "$iid"
 
   echo "$verdict" | jq -r '.blocking[]?' | while IFS= read -r issue; do
     [[ -n "$issue" ]] || continue
@@ -193,6 +198,29 @@ process_mr() {
     return 0
   fi
 
+  # Don't review a revision we've already reviewed. Without this the hourly
+  # timer re-reviews every unmerged MR forever, one note batch per tick.
+  local head_sha marker_rc=0
+  head_sha="$(echo "$mr_json" | jq -r '.sha // .diff_refs.head_sha // empty')"
+  if [[ -z "$head_sha" ]]; then
+    log::warn "MR !$iid: no head sha in MR JSON; proceeding without dedupe"
+  else
+    gitlab::mr_has_review_marker "$project" "$iid" "$head_sha" || marker_rc=$?
+    if (( marker_rc == 0 )); then
+      log::info "skipping MR !$iid: already reviewed ${head_sha:0:8}"
+      jq -n --arg p "$project" --argjson i "$iid" --arg s "${head_sha:0:8}" \
+        '{project: $p, iid: $i, action: "skipped",
+          reason: ("already reviewed sha=" + $s), merged: false}'
+      return 0
+    elif (( marker_rc == 2 )); then
+      log::error "MR !$iid: cannot read existing notes; skipping rather than risk a duplicate review"
+      jq -n --arg p "$project" --argjson i "$iid" \
+        '{project: $p, iid: $i, action: "skipped",
+          reason: "could not fetch existing notes", merged: false}'
+      return 0
+    fi
+  fi
+
   local diff_path
   diff_path="$(mktemp)"
   track_tmp "$diff_path"
@@ -213,7 +241,7 @@ process_mr() {
     log::info "dry-run: would post feedback and ${approved/true/merge} MR !$iid"
     action="dry-run"
   else
-    post_feedback "$project" "$iid" "$verdict"
+    post_feedback "$project" "$iid" "$verdict" "$head_sha"
     if [[ "$approved" == "true" && "$blocker_count" -eq 0 ]]; then
       log::info "merging MR !$iid"
       if gitlab::mr_merge "$project" "$iid"; then

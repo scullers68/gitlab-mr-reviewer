@@ -39,6 +39,30 @@ gitlab::mr_note() {
   glab mr note "$iid" --repo "$project" --message "$body" >/dev/null
 }
 
+# The marker the summary note carries so a later run can recognise a revision
+# it has already reviewed. An HTML comment, so GitLab renders nothing.
+gitlab::review_marker() {
+  local sha="$1"
+  printf '<!-- gitlab-mr-reviewer:sha=%s -->' "$sha"
+}
+
+# Succeeds (0) when some note on the MR already carries the marker for $sha.
+# Returns 1 when no such note exists, and 2 when the notes cannot be fetched —
+# callers must distinguish the two, since "unknown" is not "not reviewed".
+gitlab::mr_has_review_marker() {
+  local project="$1" iid="$2" sha="$3"
+  local encoded notes
+
+  encoded="$(jq -rn --arg p "$project" '$p | @uri')"
+  # Newest first: if this revision was reviewed, its notes are the recent ones.
+  notes="$(glab api "projects/$encoded/merge_requests/$iid/notes?per_page=100&sort=desc")" \
+    || return 2
+
+  printf '%s' "$notes" \
+    | jq -e --arg m "$(gitlab::review_marker "$sha")" \
+        'any(.[]; .body // "" | contains($m))' >/dev/null
+}
+
 # Merge an MR. Squashes, removes source branch on success.
 gitlab::mr_merge() {
   local project="$1" iid="$2"
